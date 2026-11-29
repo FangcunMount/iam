@@ -10,7 +10,7 @@ permissions:
 jobs:
   published:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 28
     env:
       IMAGE: ghcr.io/fangcunmount/iam@sha256:79801d5f701baf2ecc1584e689e37d38f73d25afb4a25fa9f29f044390f4fb3f
       CONFIG: sha256:cc893c0e2e15dacc9ca81840034a447b92a55a0e520b61e6685880b498b9b680
@@ -54,3 +54,79 @@ jobs:
               sha256sum /app/apiserver /app/iam-maintenance
             '
           printf '%s\n' 'isolated_image_payload_verified=true'
+      - name: Check out the isolated diagnostic harness
+        uses: actions/checkout@v4
+        with:
+          path: diagnostic
+          persist-credentials: false
+      - name: Check out the reviewed IAM source
+        uses: actions/checkout@v4
+        with:
+          ref: d96b3f6a286382394fe81d975c7429c4ce051931
+          path: iam-source
+          persist-credentials: false
+      - name: Check out the isolated rollback control
+        uses: actions/checkout@v4
+        with:
+          ref: 7cd2b02ef6f917fbab19e204431abce79ea76a85
+          path: iam-baseline
+          persist-credentials: false
+      - name: Check out the reviewed Broker fixture sources
+        uses: actions/checkout@v4
+        with:
+          repository: FangcunMount/infra
+          ref: 728a6008fbd06690dd467a0a77fe24d70a27468d
+          path: infra-fixture
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.9'
+          cache-dependency-path: iam-source/go.sum
+      - name: Prepare public isolated dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          go install github.com/fullstorydev/grpcurl/cmd/grpcurl@v1.9.3
+          printf '%s\n' "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          python3 -m venv "$RUNNER_TEMP/fixture-venv"
+          "$RUNNER_TEMP/fixture-venv/bin/pip" -q install PyYAML==6.0.2
+          docker pull --platform linux/amd64 --quiet docker.io/library/mysql@sha256:65ce0889751900d2dd5fc5aa5a5fb59073d401fc43df2eae6bd6afb18e7626dd
+          docker pull --platform linux/amd64 --quiet docker.io/library/redis@sha256:db5f4f7bb77caf012de2902f3b4667ff020a9e6b67e4216a027b58f72ba90eb4
+          cd "$GITHUB_WORKSPACE/infra-fixture"
+          bash scripts/rocketmq/fetch-release.sh > "$RUNNER_TEMP/broker-fetch.log" 2>&1
+          docker build --platform linux/amd64 --label org.fangcunmount.m1.fixture=iam185-hosted \
+            --iidfile "$RUNNER_TEMP/fixture-broker-image" --file components/rocketmq/Dockerfile components/rocketmq
+      - name: Start the exact published image on isolated clean-45 layouts
+        shell: bash
+        env:
+          FIXTURE_IAM_SOURCE: ${{ github.workspace }}/iam-source
+          FIXTURE_IAM_BASELINE: ${{ github.workspace }}/iam-baseline
+          FIXTURE_INFRA_REPO: ${{ github.workspace }}/infra-fixture
+        run: |
+          set -euo pipefail
+          export FIXTURE_BROKER_IMAGE FIXTURE_IAM_IMAGE
+          FIXTURE_BROKER_IMAGE=$(cat "$RUNNER_TEMP/fixture-broker-image")
+          FIXTURE_IAM_IMAGE="$IMAGE"
+          fixture="$GITHUB_WORKSPACE/diagnostic/scripts/testing/iam185-published-fixture"
+          "$RUNNER_TEMP/fixture-venv/bin/python" -B "$fixture/run.py" > "$RUNNER_TEMP/fixture-stdout.json"
+          jq -e '
+            .actual_business_verified and .both_history_layout_verified and
+            .each_mixed_layout_verified and .historical_bytes_and_binding_retained and
+            .compose_down and all(.existing_objects_unchanged[]; .) and
+            (.sequential_layouts | length)==4 and
+            all(.full_restores[]; .compared_tables==29 and .actual_amd64_oci_boot) and
+            .stages["candidate-both-pending"].refused
+          ' "$RUNNER_TEMP/fixture-stdout.json" >/dev/null
+          jq '{
+            iam_source, iam_oci_manifest, apiserver_sha256, mysql_version, sequential_layouts,
+            stages:(.stages | with_entries(.value |= del(.fixture_public_jwks_sha256))),
+            full_restores:(.full_restores | with_entries(.value |= {compared_tables,actual_amd64_oci_boot,original_payload_unchanged})),
+            historical_bytes_and_binding_retained, existing_objects_unchanged, compose_down
+          }' "$RUNNER_TEMP/fixture-stdout.json" > "$RUNNER_TEMP/iam185-summary.json"
+          cat "$RUNNER_TEMP/iam185-summary.json"
+      - name: Archive the reduced isolated receipt
+        uses: actions/upload-artifact@v7
+        with:
+          name: iam185-published-fixture-summary
+          path: ${{ runner.temp }}/iam185-summary.json
+          if-no-files-found: error
