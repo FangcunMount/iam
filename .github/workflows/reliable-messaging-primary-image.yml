@@ -109,16 +109,9 @@ jobs:
           FIXTURE_IAM_IMAGE="$IMAGE"
           fixture="$GITHUB_WORKSPACE/diagnostic/scripts/testing/iam185-published-fixture"
           "$RUNNER_TEMP/fixture-venv/bin/python" -B "$fixture/run.py" > "$RUNNER_TEMP/fixture-stdout.json"
-          jq -e '
-            .actual_business_verified and .both_history_layout_verified and
-            .each_mixed_layout_verified and .historical_bytes_and_binding_retained and
-            .compose_down and all(.existing_objects_unchanged[]; .) and
-            (.sequential_layouts | length)==4 and
-            all(.full_restores[]; .compared_tables==29 and .actual_amd64_oci_boot) and
-            .stages["candidate-both-pending"].refused
-          ' "$RUNNER_TEMP/fixture-stdout.json" >/dev/null
           jq '{
-            iam_source, iam_oci_manifest, apiserver_sha256, mysql_version, sequential_layouts,
+            iam_source, iam_oci_manifest, apiserver_sha256, mysql_version,
+            sequential_layouts:(.sequential_layouts|map(select(.stage|startswith("candidate-")))),
             stages:(.stages | with_entries(.value |= del(.fixture_public_jwks_sha256))),
             full_restores:(.full_restores | with_entries(.value |= {compared_tables,actual_amd64_oci_boot,original_payload_unchanged})),
             historical_bytes_and_binding_retained, existing_objects_unchanged, compose_down
@@ -130,3 +123,17 @@ jobs:
           name: iam185-published-fixture-summary
           path: ${{ runner.temp }}/iam185-summary.json
           if-no-files-found: error
+      - name: Verify the complete fixture result
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq -e '
+            .actual_business_verified and .both_history_layout_verified and
+            .each_mixed_layout_verified and .historical_bytes_and_binding_retained and
+            .compose_down and all(.existing_objects_unchanged[]; .) and
+            (.sequential_layouts | length)==6 and
+            (.sequential_layouts | map(select(.stage|startswith("candidate-"))) | length)==4 and
+            (.full_restores | length)==2 and
+            all(.full_restores[]; .compared_tables==29 and .actual_amd64_oci_boot) and
+            .stages["candidate-both-pending"].refused
+          ' "$RUNNER_TEMP/fixture-stdout.json" >/dev/null
