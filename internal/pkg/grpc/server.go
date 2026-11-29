@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -38,7 +37,7 @@ type Server struct {
 	healthServer  *health.Server           // 健康检查服务器
 	healthzServer *http.Server             // 独立的 HTTP 健康检查服务器
 
-	admissionClosed *atomic.Bool
+	closeAdmission context.CancelFunc
 }
 
 // Service GRPC 服务接口
@@ -67,25 +66,6 @@ func NewServer(config *Config) (*Server, error) {
 		log.Infof("ACL enabled with config file: %s, default policy: %s", config.ACL.ConfigFile, config.ACL.DefaultPolicy)
 	}
 
-	// 构建拦截器链
-	unaryInterceptors := buildUnaryInterceptors(config, acl)
-	streamInterceptors := buildStreamInterceptors(config, acl)
-	admissionClosed := new(atomic.Bool)
-	unaryInterceptors = append(unaryInterceptors, func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		if err := checkDrainAdmission(admissionClosed, info.FullMethod); err != nil {
-			return nil, err
-		}
-		return handler(ctx, req)
-	})
-	streamInterceptors = append(streamInterceptors, func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-		if err := checkDrainAdmission(admissionClosed, info.FullMethod); err != nil {
-			return err
-		}
-		return handler(srv, stream)
-	})
-
-	serverOpts = append(serverOpts, grpc.ChainUnaryInterceptor(unaryInterceptors...))
-	serverOpts = append(serverOpts, grpc.ChainStreamInterceptor(streamInterceptors...))
 	serverOpts = append(serverOpts, grpc.KeepaliveEnforcementPolicy(iamKeepaliveEnforcementPolicy()))
 
 	// 添加消息大小限制
@@ -154,6 +134,35 @@ func NewServer(config *Config) (*Server, error) {
 		secure = true
 	}
 
+	// 构建拦截器链
+	unaryInterceptors := buildUnaryInterceptors(config, acl)
+	streamInterceptors := buildStreamInterceptors(config, acl)
+	admissionCtx, closeAdmission := context.WithCancel(context.Background())
+	unaryInterceptors = append(unaryInterceptors, func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if admissionCtx.Err() != nil && !strings.HasPrefix(info.FullMethod, "/grpc.health.v1.Health/") {
+			return nil, drainUnavailable()
+		}
+		return handler(ctx, req)
+	})
+	streamInterceptors = append(streamInterceptors, func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if admissionCtx.Err() != nil {
+			return drainUnavailable()
+		}
+		if info.FullMethod == healthpb.Health_Watch_FullMethodName {
+			// A health Watch has no finite work to drain. End existing watches
+			// when admission closes so they cannot hold GracefulStop open.
+			ctx, cancel := context.WithCancel(stream.Context())
+			defer cancel()
+			stop := context.AfterFunc(admissionCtx, cancel)
+			defer stop()
+			return handler(srv, healthWatchStream{ServerStream: stream, ctx: ctx})
+		}
+		return handler(srv, stream)
+	})
+
+	serverOpts = append(serverOpts, grpc.ChainUnaryInterceptor(unaryInterceptors...))
+	serverOpts = append(serverOpts, grpc.ChainStreamInterceptor(streamInterceptors...))
+
 	// 创建 GRPC 服务器
 	grpcServer := grpc.NewServer(serverOpts...)
 
@@ -179,7 +188,7 @@ func NewServer(config *Config) (*Server, error) {
 		acl:          acl,
 		healthServer: healthSrv,
 
-		admissionClosed: admissionClosed,
+		closeAdmission: closeAdmission,
 	}, nil
 }
 
@@ -349,18 +358,24 @@ func parseTLSVersion(version string) uint16 {
 	}
 }
 
-func checkDrainAdmission(closed *atomic.Bool, method string) error {
-	if closed.Load() && !strings.HasPrefix(method, "/grpc.health.v1.Health/") {
-		return status.Error(codes.Unavailable, "IAM gRPC server is draining")
-	}
-	return nil
+type healthWatchStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s healthWatchStream) Context() context.Context {
+	return s.ctx
+}
+
+func drainUnavailable() error {
+	return status.Error(codes.Unavailable, "IAM gRPC server is draining")
 }
 
 // BeginDrain closes admission before health changes while allowing handlers
 // that already entered to finish under their existing transport.
 func (s *Server) BeginDrain() {
-	if s.admissionClosed != nil {
-		s.admissionClosed.Store(true)
+	if s.closeAdmission != nil {
+		s.closeAdmission()
 	}
 	if s.healthServer != nil {
 		s.healthServer.Shutdown()

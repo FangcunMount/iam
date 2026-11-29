@@ -93,6 +93,14 @@ func TestTransactionDrainRejectsNewProfileWhileHTTPStillActive(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer connection.Close()
+	healthClient := healthpb.NewHealthClient(connection)
+	watch, err := healthClient.Watch(ctx, &healthpb.HealthCheckRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state, err := watch.Recv(); err != nil || state.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+		t.Fatalf("health watch did not begin while serving: %v, %v", state, err)
+	}
 	profiles := identityv2.NewProfileCommandClient(connection)
 	request := &identityv2.CreateProfileRequest{UserId: "100", LegalName: "fixture"}
 	previous := make(chan error, 1)
@@ -127,6 +135,30 @@ func TestTransactionDrainRejectsNewProfileWhileHTTPStillActive(t *testing.T) {
 	if _, err := profiles.CreateProfile(ctx, request); status.Code(err) != codes.Unavailable {
 		t.Fatalf("expected new write to be refused during HTTP drain, got %v", err)
 	}
+	newWatch, err := healthClient.Watch(ctx, &healthpb.HealthCheckRequest{})
+	if err == nil {
+		_, err = newWatch.Recv()
+	}
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("expected new health watch to be refused during drain, got %v", err)
+	}
+	watchEnded := make(chan error, 1)
+	go func() {
+		for {
+			if _, err := watch.Recv(); err != nil {
+				watchEnded <- err
+				return
+			}
+		}
+	}()
+	select {
+	case err := <-watchEnded:
+		if status.Code(err) != codes.Canceled {
+			t.Fatalf("expected existing health watch to be canceled, got %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("existing health watch did not end after admission closed")
+	}
 	stream, err := reflectionpb.NewServerReflectionClient(connection).ServerReflectionInfo(ctx)
 	if err != nil {
 		if status.Code(err) != codes.Unavailable {
@@ -145,7 +177,7 @@ func TestTransactionDrainRejectsNewProfileWhileHTTPStillActive(t *testing.T) {
 		t.Fatal("drain admitted a new write or closed MySQL too early")
 	}
 	for _, service := range []string{"", "iam.identity.v2.ProfileCommand"} {
-		result, err := healthpb.NewHealthClient(connection).Check(ctx, &healthpb.HealthCheckRequest{Service: service})
+		result, err := healthClient.Check(ctx, &healthpb.HealthCheckRequest{Service: service})
 		if err != nil || result.GetStatus() != healthpb.HealthCheckResponse_NOT_SERVING {
 			t.Fatalf("expected health to show NOT_SERVING for %q, got %v, %v", service, result, err)
 		}
