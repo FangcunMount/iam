@@ -82,6 +82,7 @@ def process_proof(directory, compose, broker_name, route, creds_path, ca, mysql_
         return data
 
     install_version(44)
+    print('synthetic schema 44 fixture ready',file=sys.stderr,flush=True)
     legacy=legacy_hashes()
     standard=sql(archive_row+'rm_outbox')
     assert len(standard)==64
@@ -92,6 +93,7 @@ def process_proof(directory, compose, broker_name, route, creds_path, ca, mysql_
                 "SELECT owner,protocol_type,store_id,writer_epoch,route_revision,generation FROM iam_authz_message_protocol;")
     assert binding=='iam.mysql\tiam-f05-full\tproof-1\t1\niam.mysql\ttransaction\tiam-f05-full\tproof-1\tm3-1\t2'
     install_version(45)
+    print('synthetic schema 45 fixture ready',file=sys.stderr,flush=True)
     assert sql("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('iam_fresh_bootstrap_journal','iam_bootstrap_policy_notification')")=='0'
     assert legacy_hashes()==legacy and sql(archive_row+'rm_outbox')==standard
     assert sql("SELECT COUNT(*) FROM domain_event_outbox WHERE status='published' AND published_at IS NOT NULL; "
@@ -343,6 +345,7 @@ def process_proof(directory, compose, broker_name, route, creds_path, ca, mysql_
             assert sql("SELECT owner,store_id,writer_epoch,schema_version FROM rm_tx_binding; "
                        "SELECT owner,protocol_type,store_id,writer_epoch,route_revision,generation FROM iam_authz_message_protocol;")==binding
             observe_image(stage, standard_table, legacy_table)
+            print(f'{stage} startup and mTLS verified',file=sys.stderr,flush=True)
             layouts.append(dict(stage=stage, standard_table=standard_table, legacy_table=legacy_table,
                                 original_history_bytes=True, original_transaction_binding=True,
                                 clean_ledger=45, objects_are_base_tables=True))

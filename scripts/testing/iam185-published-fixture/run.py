@@ -104,7 +104,6 @@ with tempfile.TemporaryDirectory(prefix=project+'-') as raw:
     spec.pop('name',None)
     for network in spec['networks'].values():
         network.pop('name',None)
-        network['internal']=True
     for service in spec['services'].values():
         service['restart']='no'
         service['pull_policy']='never'
@@ -144,7 +143,13 @@ with tempfile.TemporaryDirectory(prefix=project+'-') as raw:
         'command':['redis-server','--requirepass',redis_password,'--save','','--appendonly','no'],
         'healthcheck':{'test':['CMD','redis-cli','-a',redis_password,'ping'],'interval':'2s','timeout':'2s','retries':30},
     }
-    path=directory/'compose.json' 
+    for service in spec['services'].values():
+        for binding in service.get('ports',()):
+            if isinstance(binding, str):
+                assert binding.startswith('127.0.0.1:')
+            else:
+                assert binding['host_ip']=='127.0.0.1'
+    path=directory/'compose.json'
     path.write_text(json.dumps(spec))
     compose=docker+base+['-f',str(path)]
     started=time.monotonic()
@@ -179,6 +184,7 @@ with tempfile.TemporaryDirectory(prefix=project+'-') as raw:
         broker_name=dc('inspect','--format','{{.Name}}',broker).removeprefix('/')
         assert broker_name==project+'-broker-1'
         assert run(['docker','context','show']).stdout.strip()=='default'
+        print('owned Broker TLS and loopback ports ready',file=sys.stderr,flush=True)
         provision=run(['python3',str(repo/'scripts/rocketmq/provision.py'),'--container',broker_name,
                      '--project',project,'--manifest',str(manifest_file),'--credentials',str(creds)],timeout=220,check=False)
         (receipt_dir/'provision.log').write_text(provision.stdout+provision.stderr)
@@ -187,6 +193,7 @@ with tempfile.TemporaryDirectory(prefix=project+'-') as raw:
         assert receipt['provision']['verified']
         publisher=directory/'app-publisher.json'
         publisher.write_text(json.dumps(accounts['publisher']));publisher.chmod(0o600)
+        print('owned Broker route provisioned',file=sys.stderr,flush=True)
         process_proof(directory,compose,broker_name,route,publisher,ca,mysql_tls,mysql_port,redis_port,mysql_password,redis_password,grpc,image_http,image_grpc)
     finally:
         result=run(compose+['down','-v','--remove-orphans','--timeout','25'],timeout=65,check=False)
