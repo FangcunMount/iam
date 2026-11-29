@@ -6,14 +6,18 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/reflection"
+	"google.golang.org/grpc/status"
 	"gopkg.in/yaml.v3"
 
 	"github.com/FangcunMount/component-base/pkg/grpc/interceptors"
@@ -33,6 +37,8 @@ type Server struct {
 	acl           *interceptors.ServiceACL // 服务级 ACL
 	healthServer  *health.Server           // 健康检查服务器
 	healthzServer *http.Server             // 独立的 HTTP 健康检查服务器
+
+	admissionClosed *atomic.Bool
 }
 
 // Service GRPC 服务接口
@@ -64,6 +70,19 @@ func NewServer(config *Config) (*Server, error) {
 	// 构建拦截器链
 	unaryInterceptors := buildUnaryInterceptors(config, acl)
 	streamInterceptors := buildStreamInterceptors(config, acl)
+	admissionClosed := new(atomic.Bool)
+	unaryInterceptors = append(unaryInterceptors, func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if err := checkDrainAdmission(admissionClosed, info.FullMethod); err != nil {
+			return nil, err
+		}
+		return handler(ctx, req)
+	})
+	streamInterceptors = append(streamInterceptors, func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if err := checkDrainAdmission(admissionClosed, info.FullMethod); err != nil {
+			return err
+		}
+		return handler(srv, stream)
+	})
 
 	serverOpts = append(serverOpts, grpc.ChainUnaryInterceptor(unaryInterceptors...))
 	serverOpts = append(serverOpts, grpc.ChainStreamInterceptor(streamInterceptors...))
@@ -159,6 +178,8 @@ func NewServer(config *Config) (*Server, error) {
 		mtlsCreds:    mtlsCreds,
 		acl:          acl,
 		healthServer: healthSrv,
+
+		admissionClosed: admissionClosed,
 	}, nil
 }
 
@@ -325,6 +346,24 @@ func parseTLSVersion(version string) uint16 {
 		return 0x0304 // tls.VersionTLS13
 	default:
 		return 0x0303 // 默认 TLS 1.2
+	}
+}
+
+func checkDrainAdmission(closed *atomic.Bool, method string) error {
+	if closed.Load() && !strings.HasPrefix(method, "/grpc.health.v1.Health/") {
+		return status.Error(codes.Unavailable, "IAM gRPC server is draining")
+	}
+	return nil
+}
+
+// BeginDrain closes admission before health changes while allowing handlers
+// that already entered to finish under their existing transport.
+func (s *Server) BeginDrain() {
+	if s.admissionClosed != nil {
+		s.admissionClosed.Store(true)
+	}
+	if s.healthServer != nil {
+		s.healthServer.Shutdown()
 	}
 }
 
