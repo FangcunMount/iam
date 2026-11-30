@@ -170,10 +170,15 @@ func (s *apiServer) buildShutdownSequenceDeps(lifecycle processruntime.Lifecycle
 	if s.grpcServer != nil {
 		previousBeginDrain := deps.beginDrain
 		deps.beginDrain = func() {
+			if deps.transactionMode {
+				s.grpcServer.BeginDrain()
+			}
 			if previousBeginDrain != nil {
 				previousBeginDrain()
 			}
-			s.grpcServer.SetServingStatus("", healthpb.HealthCheckResponse_NOT_SERVING)
+			if !deps.transactionMode {
+				s.grpcServer.SetServingStatus("", healthpb.HealthCheckResponse_NOT_SERVING)
+			}
 		}
 		deps.closeGRPC = func() error {
 			// Legacy Close forces Stop after5s and does not join the method handler.

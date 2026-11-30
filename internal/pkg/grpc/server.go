@@ -6,14 +6,19 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/reflection"
+	reflectionv1 "google.golang.org/grpc/reflection/grpc_reflection_v1"
+	reflectionv1alpha "google.golang.org/grpc/reflection/grpc_reflection_v1alpha"
+	"google.golang.org/grpc/status"
 	"gopkg.in/yaml.v3"
 
 	"github.com/FangcunMount/component-base/pkg/grpc/interceptors"
@@ -33,6 +38,8 @@ type Server struct {
 	acl           *interceptors.ServiceACL // 服务级 ACL
 	healthServer  *health.Server           // 健康检查服务器
 	healthzServer *http.Server             // 独立的 HTTP 健康检查服务器
+
+	closeAdmission context.CancelFunc
 }
 
 // Service GRPC 服务接口
@@ -61,12 +68,6 @@ func NewServer(config *Config) (*Server, error) {
 		log.Infof("ACL enabled with config file: %s, default policy: %s", config.ACL.ConfigFile, config.ACL.DefaultPolicy)
 	}
 
-	// 构建拦截器链
-	unaryInterceptors := buildUnaryInterceptors(config, acl)
-	streamInterceptors := buildStreamInterceptors(config, acl)
-
-	serverOpts = append(serverOpts, grpc.ChainUnaryInterceptor(unaryInterceptors...))
-	serverOpts = append(serverOpts, grpc.ChainStreamInterceptor(streamInterceptors...))
 	serverOpts = append(serverOpts, grpc.KeepaliveEnforcementPolicy(iamKeepaliveEnforcementPolicy()))
 
 	// 添加消息大小限制
@@ -135,6 +136,38 @@ func NewServer(config *Config) (*Server, error) {
 		secure = true
 	}
 
+	// 构建拦截器链
+	unaryInterceptors := buildUnaryInterceptors(config, acl)
+	streamInterceptors := buildStreamInterceptors(config, acl)
+	admissionCtx, closeAdmission := context.WithCancel(context.Background())
+	unaryInterceptors = append(unaryInterceptors, func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if admissionCtx.Err() != nil && !strings.HasPrefix(info.FullMethod, "/grpc.health.v1.Health/") {
+			return nil, drainUnavailable()
+		}
+		return handler(ctx, req)
+	})
+	streamInterceptors = append(streamInterceptors, func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if admissionCtx.Err() != nil {
+			return drainUnavailable()
+		}
+		switch info.FullMethod {
+		case healthpb.Health_Watch_FullMethodName,
+			reflectionv1.ServerReflection_ServerReflectionInfo_FullMethodName,
+			reflectionv1alpha.ServerReflection_ServerReflectionInfo_FullMethodName:
+			// Diagnostic streams have no business work to finish.
+			ctx, cancel := context.WithCancel(stream.Context())
+			defer cancel()
+			stop := context.AfterFunc(admissionCtx, cancel)
+			defer stop()
+			return handler(srv, diagnosticStream{ServerStream: stream, ctx: ctx})
+		default:
+			return handler(srv, stream)
+		}
+	})
+
+	serverOpts = append(serverOpts, grpc.ChainUnaryInterceptor(unaryInterceptors...))
+	serverOpts = append(serverOpts, grpc.ChainStreamInterceptor(streamInterceptors...))
+
 	// 创建 GRPC 服务器
 	grpcServer := grpc.NewServer(serverOpts...)
 
@@ -159,6 +192,8 @@ func NewServer(config *Config) (*Server, error) {
 		mtlsCreds:    mtlsCreds,
 		acl:          acl,
 		healthServer: healthSrv,
+
+		closeAdmission: closeAdmission,
 	}, nil
 }
 
@@ -325,6 +360,55 @@ func parseTLSVersion(version string) uint16 {
 		return 0x0304 // tls.VersionTLS13
 	default:
 		return 0x0303 // 默认 TLS 1.2
+	}
+}
+
+type diagnosticStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s diagnosticStream) Context() context.Context {
+	return s.ctx
+}
+
+func (s diagnosticStream) RecvMsg(message any) error {
+	return s.untilCanceled(func() error { return s.ServerStream.RecvMsg(message) })
+}
+
+func (s diagnosticStream) SendMsg(message any) error {
+	return s.untilCanceled(func() error { return s.ServerStream.SendMsg(message) })
+}
+
+func (s diagnosticStream) untilCanceled(operation func() error) error {
+	if err := s.ctx.Err(); err != nil {
+		return status.FromContextError(err).Err()
+	}
+
+	// The transport I/O waits on the original stream context. Returning from
+	// the diagnostic handler closes that transport stream and releases the I/O.
+	done := make(chan error, 1)
+	go func() { done <- operation() }()
+	select {
+	case err := <-done:
+		return err
+	case <-s.ctx.Done():
+		return status.FromContextError(s.ctx.Err()).Err()
+	}
+}
+
+func drainUnavailable() error {
+	return status.Error(codes.Unavailable, "IAM gRPC server is draining")
+}
+
+// BeginDrain closes admission before health changes while allowing handlers
+// that already entered to finish under their existing transport.
+func (s *Server) BeginDrain() {
+	if s.closeAdmission != nil {
+		s.closeAdmission()
+	}
+	if s.healthServer != nil {
+		s.healthServer.Shutdown()
 	}
 }
 
