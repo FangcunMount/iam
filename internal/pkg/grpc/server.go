@@ -16,6 +16,8 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/reflection"
+	reflectionv1 "google.golang.org/grpc/reflection/grpc_reflection_v1"
+	reflectionv1alpha "google.golang.org/grpc/reflection/grpc_reflection_v1alpha"
 	"google.golang.org/grpc/status"
 	"gopkg.in/yaml.v3"
 
@@ -148,16 +150,19 @@ func NewServer(config *Config) (*Server, error) {
 		if admissionCtx.Err() != nil {
 			return drainUnavailable()
 		}
-		if info.FullMethod == healthpb.Health_Watch_FullMethodName {
-			// A health Watch has no finite work to drain. End existing watches
-			// when admission closes so they cannot hold GracefulStop open.
+		switch info.FullMethod {
+		case healthpb.Health_Watch_FullMethodName,
+			reflectionv1.ServerReflection_ServerReflectionInfo_FullMethodName,
+			reflectionv1alpha.ServerReflection_ServerReflectionInfo_FullMethodName:
+			// Diagnostic streams have no business work to finish.
 			ctx, cancel := context.WithCancel(stream.Context())
 			defer cancel()
 			stop := context.AfterFunc(admissionCtx, cancel)
 			defer stop()
-			return handler(srv, healthWatchStream{ServerStream: stream, ctx: ctx})
+			return handler(srv, diagnosticStream{ServerStream: stream, ctx: ctx})
+		default:
+			return handler(srv, stream)
 		}
-		return handler(srv, stream)
 	})
 
 	serverOpts = append(serverOpts, grpc.ChainUnaryInterceptor(unaryInterceptors...))
@@ -358,13 +363,38 @@ func parseTLSVersion(version string) uint16 {
 	}
 }
 
-type healthWatchStream struct {
+type diagnosticStream struct {
 	grpc.ServerStream
 	ctx context.Context
 }
 
-func (s healthWatchStream) Context() context.Context {
+func (s diagnosticStream) Context() context.Context {
 	return s.ctx
+}
+
+func (s diagnosticStream) RecvMsg(message any) error {
+	return s.untilCanceled(func() error { return s.ServerStream.RecvMsg(message) })
+}
+
+func (s diagnosticStream) SendMsg(message any) error {
+	return s.untilCanceled(func() error { return s.ServerStream.SendMsg(message) })
+}
+
+func (s diagnosticStream) untilCanceled(operation func() error) error {
+	if err := s.ctx.Err(); err != nil {
+		return status.FromContextError(err).Err()
+	}
+
+	// The transport I/O waits on the original stream context. Returning from
+	// the diagnostic handler closes that transport stream and releases the I/O.
+	done := make(chan error, 1)
+	go func() { done <- operation() }()
+	select {
+	case err := <-done:
+		return err
+	case <-s.ctx.Done():
+		return status.FromContextError(s.ctx.Err()).Err()
+	}
 }
 
 func drainUnavailable() error {

@@ -23,6 +23,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	reflectionv1 "google.golang.org/grpc/reflection/grpc_reflection_v1"
 	reflectionpb "google.golang.org/grpc/reflection/grpc_reflection_v1alpha"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
@@ -101,6 +102,30 @@ func TestTransactionDrainRejectsNewProfileWhileHTTPStillActive(t *testing.T) {
 	if state, err := watch.Recv(); err != nil || state.GetStatus() != healthpb.HealthCheckResponse_SERVING {
 		t.Fatalf("health watch did not begin while serving: %v, %v", state, err)
 	}
+	reflection, err := reflectionpb.NewServerReflectionClient(connection).ServerReflectionInfo(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reflection.Send(&reflectionpb.ServerReflectionRequest{
+		MessageRequest: &reflectionpb.ServerReflectionRequest_ListServices{ListServices: "*"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := reflection.Recv(); err != nil || result.GetListServicesResponse() == nil {
+		t.Fatalf("diagnostic reflection did not begin while serving: %v, %v", result, err)
+	}
+	reflectionStable, err := reflectionv1.NewServerReflectionClient(connection).ServerReflectionInfo(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reflectionStable.Send(&reflectionv1.ServerReflectionRequest{
+		MessageRequest: &reflectionv1.ServerReflectionRequest_ListServices{ListServices: "*"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := reflectionStable.Recv(); err != nil || result.GetListServicesResponse() == nil {
+		t.Fatalf("stable diagnostic reflection did not begin while serving: %v, %v", result, err)
+	}
 	profiles := identityv2.NewProfileCommandClient(connection)
 	request := &identityv2.CreateProfileRequest{UserId: "100", LegalName: "fixture"}
 	previous := make(chan error, 1)
@@ -158,6 +183,13 @@ func TestTransactionDrainRejectsNewProfileWhileHTTPStillActive(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("existing health watch did not end after admission closed")
+	}
+	// Diagnostic streams end while the already admitted Profile and HTTP requests are still active.
+	if _, err := reflection.Recv(); status.Code(err) != codes.Canceled {
+		t.Fatalf("expected existing reflection to end when draining, got %v", err)
+	}
+	if _, err := reflectionStable.Recv(); status.Code(err) != codes.Canceled {
+		t.Fatalf("expected existing stable reflection to end when draining, got %v", err)
 	}
 	stream, err := reflectionpb.NewServerReflectionClient(connection).ServerReflectionInfo(ctx)
 	if err != nil {
