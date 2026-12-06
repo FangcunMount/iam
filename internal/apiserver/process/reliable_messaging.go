@@ -22,8 +22,8 @@ func configureReliableShutdownFailure(gs *shutdown.GracefulShutdown, enabled boo
 	if !enabled {
 		return
 	}
-	gs.SetErrorHandler(shutdown.ErrorFunc(func(error) {
-		log.Errorw("reliable messaging shutdown failed; terminating without successful drain", "exit_code", 1)
+	gs.SetErrorHandler(shutdown.ErrorFunc(func(err error) {
+		log.Errorw("IAM graceful shutdown failed", "exit_code", 1, "error", err)
 		log.Flush()
 		os.Exit(1)
 	}))

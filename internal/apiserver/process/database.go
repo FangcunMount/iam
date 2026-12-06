@@ -3,6 +3,7 @@ package process
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -364,16 +365,13 @@ func (dm *DatabaseManager) GetCacheRedisClient() (*redis.Client, error) {
 
 // Close 关闭所有数据库连接
 func (dm *DatabaseManager) Close() error {
-	var lastErr error
+	var cacheErr error
 	if dm.cacheRegistry != nil {
 		if err := dm.cacheRegistry.Close(); err != nil {
-			lastErr = err
+			cacheErr = fmt.Errorf("close Redis connections: %w", err)
 		}
 	}
-	if err := dm.registry.Close(); err != nil {
-		lastErr = err
-	}
-	return lastErr
+	return errors.Join(cacheErr, dm.registry.Close())
 }
 
 // HealthCheck 健康检查

@@ -44,7 +44,7 @@ func runTransactionShutdownSequence(deps shutdownSequenceDeps) error {
 		name string
 		run  func() error
 	}{
-		{"suggest", deps.suggestCleanup}, {"identity", deps.identityCleanup}, {"MySQL", deps.closeDatabase},
+		{"suggest", deps.suggestCleanup}, {"identity", deps.identityCleanup}, {"database connections", deps.closeDatabase},
 	} {
 		if step.run != nil {
 			if err := step.run(); err != nil {
