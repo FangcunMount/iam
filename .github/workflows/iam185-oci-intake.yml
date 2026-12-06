@@ -1,0 +1,114 @@
+name: IAM #185 exact encrypted OCI intake
+
+on:
+  push:
+    branches: [codex/iam185-exact-oci-intake-20261206]
+    paths: [.github/workflows/iam185-oci-intake.yml]
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  intake:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      IMAGE: ghcr.io/fangcunmount/iam@sha256:79801d5f701baf2ecc1584e689e37d38f73d25afb4a25fa9f29f044390f4fb3f
+      CONFIG: sha256:cc893c0e2e15dacc9ca81840034a447b92a55a0e520b61e6685880b498b9b680
+      REVISION: d96b3f6a286382394fe81d975c7429c4ce051931
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Read image by digest and encrypt the OCI archive
+        shell: bash
+        env:
+          PACKAGE_READ_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          umask 077
+          work=$(mktemp -d "$RUNNER_TEMP/iam185.XXXXXXXX")
+          if ! command -v skopeo >/dev/null; then
+            sudo -n apt-get update -qq
+            sudo -n apt-get install -y -qq --no-install-recommends skopeo
+          fi
+          auth="$work/auth.json"
+          printf '%s' "$PACKAGE_READ_TOKEN" |
+            skopeo login --authfile "$auth" --username "$GITHUB_ACTOR" --password-stdin ghcr.io >/dev/null
+          unset PACKAGE_READ_TOKEN
+          trap 'skopeo logout --authfile "$auth" ghcr.io >/dev/null 2>&1 || true' EXIT
+          skopeo --override-os linux --override-arch amd64 copy --quiet \
+            --src-authfile "$auth" --preserve-digests \
+            "docker://$IMAGE" "oci:$work/layout:approved"
+          export ARCHIVE_ROOT="$work"
+          python3 - <<'PY'
+          from hashlib import sha256
+          import json
+          import os
+          from pathlib import Path
+          import stat
+          import tarfile
+
+          root = Path(os.environ['ARCHIVE_ROOT'])
+          layout = root/'layout'
+          manifest_digest = os.environ['IMAGE'].split('@', 1)[1]
+          runtime_tag = 'iam185-exact:' + os.environ['REVISION']
+          descriptor, = json.loads((layout/'index.json').read_bytes())['manifests']
+          assert descriptor['digest'] == manifest_digest
+
+          def blob_path(desc):
+              algorithm, digest = desc['digest'].split(':', 1)
+              assert algorithm == 'sha256' and len(digest) == 64 and int(digest,16) >= 0
+              name = f'blobs/sha256/{digest}'
+              path = layout/name
+              info = path.lstat()
+              assert stat.S_ISREG(info.st_mode) and info.st_size == desc['size']
+              with path.open('rb') as blob:
+                  from hashlib import file_digest
+                  assert file_digest(blob, 'sha256').hexdigest() == digest
+              return name
+
+          manifest_file = blob_path(descriptor)
+          assert sha256((layout/manifest_file).read_bytes()).hexdigest() == manifest_digest[7:]
+          manifest = json.loads((layout/manifest_file).read_bytes())
+          assert manifest['config']['digest'] == os.environ['CONFIG']
+          config_file = blob_path(manifest['config'])
+          config = json.loads((layout/config_file).read_bytes())
+          assert (config['os'], config['architecture']) == ('linux','amd64')
+          assert config['config']['User'] == 'www' and config['config']['Entrypoint'] == ['/app/apiserver']
+          assert config['config']['Labels']['org.opencontainers.image.revision'] == os.environ['REVISION']
+          layers = [blob_path(layer) for layer in manifest['layers']]
+          assert len(layers) == len(set(layers)) == 9
+          (layout/'manifest.json').write_text(json.dumps([
+              {'Config': config_file, 'RepoTags': [runtime_tag], 'Layers': layers}
+          ])+'\n')
+          with tarfile.open(root/'iam185.oci.tar','w') as archive:
+              for name in ['oci-layout','index.json','manifest.json',manifest_file,config_file,*layers]:
+                  archive.add(layout/name,arcname=name,recursive=False)
+          PY
+          docker image load -i "$work/iam185.oci.tar" >/dev/null
+          docker image inspect "iam185-exact:$REVISION" | jq -e \
+            --arg config "$CONFIG" --arg manifest "${IMAGE#*@}" --arg revision "$REVISION" '
+            length==1 and (.[0] |
+              (.Id == $config or .Id == $manifest) and .Architecture == "amd64" and .Os == "linux" and
+              .Config.Labels["org.opencontainers.image.revision"] == $revision and .Config.User == "www"
+            )' >/dev/null
+          output="$RUNNER_TEMP/iam185-encrypted"
+          mkdir "$output"
+          openssl cms -encrypt -aes-256-gcm -binary -stream -outform DER \
+            -in "$work/iam185.oci.tar" -out "$output/iam185.oci.tar.cms" \
+            -recip .github/iam185-oci-intake/recipient-cert.pem
+          (
+            cd "$output"
+            sha256sum iam185.oci.tar.cms > SHA256SUMS
+          )
+      - name: Retain only the encrypted archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: iam185-exact-encrypted-oci
+          path: ${{ runner.temp }}/iam185-encrypted/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
