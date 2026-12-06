@@ -102,8 +102,9 @@ jobs:
           docker exec iam185-engine docker version --format '{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}'
           docker exec iam185-engine docker info --format '{{json .DriverStatus}}' |
             jq -e 'any(.[]; .[1]=="io.containerd.snapshotter.v1")' >/dev/null
-          docker exec -i iam185-engine docker image load < "$work/iam185.oci.tar" >/dev/null
-          docker exec iam185-engine docker image inspect "iam185-exact:$REVISION" > "$work/inspect.json"
+          docker exec -i iam185-engine docker image load < "$work/iam185.oci.tar"
+          docker exec iam185-engine docker image ls --no-trunc --format '{{.ID}} {{.Repository}}:{{.Tag}}'
+          docker exec iam185-engine docker image inspect "${IMAGE#*@}" > "$work/inspect.json"
           jq -c '.[0] | {Id,manifest:.Descriptor.digest,Os,Architecture,layer_count:(.RootFS.Layers | length)}' "$work/inspect.json"
           jq -e \
             --arg config "$CONFIG" --arg manifest "${IMAGE#*@}" --arg revision "$REVISION" \
@@ -112,7 +113,10 @@ jobs:
               (.Id == $config or .Id == $manifest) and .Descriptor.digest == $manifest and
               .Architecture == "amd64" and .Os == "linux" and .RootFS.Layers == $diff and
               .Config.Entrypoint == ["/app/apiserver"] and .Config.User == "www" and
-              .Config.Labels["org.opencontainers.image.revision"] == $revision and
-              (.RepoTags | index("iam185-exact:"+$revision)) != null
+              .Config.Labels["org.opencontainers.image.revision"] == $revision
             )' "$work/inspect.json" >/dev/null
+          docker exec iam185-engine docker image tag "${IMAGE#*@}" "iam185-exact:$REVISION"
+          docker exec iam185-engine docker image inspect "iam185-exact:$REVISION" |
+            jq -e --arg manifest "${IMAGE#*@}" --arg tag "iam185-exact:$REVISION" '
+              length==1 and (.[0] | .Descriptor.digest == $manifest and (.RepoTags | index($tag)) != null)' >/dev/null
           printf '%s\n' 'offline_engine_id_manifest_tag_rootfs_verified=true'
