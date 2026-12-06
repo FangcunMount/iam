@@ -1,0 +1,26 @@
+name: IAM compatibility reopen fixture
+
+on:
+  push:
+    branches: [codex/iam185-exact-oci-intake-20261206]
+    paths:
+      - .github/workflows/iam185-reopen-replay.yml
+      - .github/iam185-reopen-replay/**
+
+permissions:
+  contents: read
+
+jobs:
+  reopen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify the held lock and reload recovery using isolated Nginx
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          docker pull nginx:1.28.0-alpine
+          docker image inspect nginx:1.28.0-alpine --format '{{.Id}}'
+          python3 -B .github/iam185-reopen-replay/fixture.py
