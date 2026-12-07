@@ -233,6 +233,35 @@ jobs:
             IAM_DB_OPS_OPERATION=status \
             scripts/dbops/database-operation.sh
 
+          full_chain_sql() {
+            mysql --host="$MYSQL_HOST" --port="$MYSQL_PORT" --user="$MYSQL_USERNAME" iam_full_chain --execute="$1"
+          }
+          full_chain_status() {
+            MYSQL_DBNAME=iam_full_chain \
+              IAM_DB_OPS_BACKUP_DIR="${RUNNER_TEMP}/iam-full-chain-dbops" \
+              IAM_DB_OPS_OPERATION=status scripts/dbops/database-operation.sh
+          }
+          full_chain_sql 'RENAME TABLE domain_event_outbox TO iam_domain_event_outbox_history;'
+          full_chain_status
+          full_chain_sql 'RENAME TABLE rm_outbox TO iam_rm_outbox_history;'
+          full_chain_status
+          full_chain_sql 'RENAME TABLE iam_domain_event_outbox_history TO domain_event_outbox;'
+          full_chain_status
+
+          # An extra copy must not consume the optional audit-table allowance.
+          full_chain_sql 'DROP TABLE IF EXISTS iam_authorization_retirement_audit; CREATE TABLE rm_outbox LIKE iam_rm_outbox_history;'
+          if full_chain_status; then
+            echo 'database status accepted both physical names of the standard Outbox'
+            exit 1
+          fi
+          full_chain_sql 'DROP TABLE rm_outbox; CREATE VIEW rm_outbox AS SELECT * FROM iam_rm_outbox_history;'
+          if full_chain_status; then
+            echo 'database status accepted an Outbox view'
+            exit 1
+          fi
+          full_chain_sql 'DROP VIEW rm_outbox; RENAME TABLE iam_rm_outbox_history TO rm_outbox;'
+          full_chain_status
+
       - name: Verify role model replay, archival and rollback with MySQL 8
         env:
           ROLE_MODEL_REQUIRE_MYSQL: 'true'
