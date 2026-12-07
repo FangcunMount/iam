@@ -345,10 +345,35 @@ database_status() {
   # Only the explicitly installed clean45 layout owns this new object. Do not
   # admit a premature table under older heads, or broaden to future versions.
   local native_schema_objects=""
+  local runtime_table_name="TABLE_NAME"
   if [ "$migration_state" = $'45\t0\t1' ]; then
     native_schema_objects="'messaging_native_limit_notices', "
+    # The two retired physical tables retain their original runtime inventory
+    # identity. Counting that identity once rejects a coexisting original and
+    # historical name, even when the optional audit table is absent.
+    runtime_table_name="CASE BINARY TABLE_NAME
+      WHEN 'iam_domain_event_outbox_history' THEN 'domain_event_outbox'
+      WHEN 'iam_rm_outbox_history' THEN 'rm_outbox'
+      ELSE TABLE_NAME END"
   fi
-  if ! schema_guard_state="$($MYSQL_BIN --defaults-extra-file="$MYSQL_DEFAULTS" --batch --skip-column-names "$MYSQL_DBNAME" -e "/* iam_schema_guard */ SELECT COALESCE(SUM(TABLE_TYPE = 'BASE TABLE' AND TABLE_NAME IN (${native_schema_objects}'auth_credentials', 'auth_login_identities', 'authz_assignments', 'authz_permission_grants', 'authz_policy_versions', 'authz_resources', 'authz_roles', 'domain_event_outbox', 'rm_outbox', 'rm_tx_binding', 'rm_tx_request', 'rm_tx_execution', 'rm_tx_witness', 'iam_authz_message_protocol', 'iam_authz_operations', 'iam_nsq_failure_audit', 'iam_message_failure_audit', 'identity_session_revocation_outbox', 'idp_wechat_apps', 'iam_role_inheritance_archives', 'iam_role_model_migrations', 'iam_condition_retirement_migrations', 'iam_scope_migrations', 'jwks_keys', 'profile_links', 'profiles', 'schema_migrations', 'users')), 0), COUNT(*), COALESCE(SUM(NOT (TABLE_TYPE = 'BASE TABLE' AND TABLE_NAME IN (${native_schema_objects}'iam_authorization_retirement_audit', 'auth_credentials', 'auth_login_identities', 'authz_assignments', 'authz_permission_grants', 'authz_policy_versions', 'authz_resources', 'authz_roles', 'domain_event_outbox', 'rm_outbox', 'rm_tx_binding', 'rm_tx_request', 'rm_tx_execution', 'rm_tx_witness', 'iam_authz_message_protocol', 'iam_authz_operations', 'iam_nsq_failure_audit', 'iam_message_failure_audit', 'identity_session_revocation_outbox', 'idp_wechat_apps', 'iam_role_inheritance_archives', 'iam_role_model_migrations', 'iam_condition_retirement_migrations', 'iam_scope_migrations', 'jwks_keys', 'profile_links', 'profiles', 'schema_migrations', 'users'))), 0) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE();" 2>"$ERROR_PATH")"; then
+  local required_tables="${native_schema_objects}'auth_credentials', 'auth_login_identities', 'authz_assignments',
+    'authz_permission_grants', 'authz_policy_versions', 'authz_resources', 'authz_roles',
+    'domain_event_outbox', 'rm_outbox', 'rm_tx_binding', 'rm_tx_request', 'rm_tx_execution', 'rm_tx_witness',
+    'iam_authz_message_protocol', 'iam_authz_operations', 'iam_nsq_failure_audit', 'iam_message_failure_audit',
+    'identity_session_revocation_outbox', 'idp_wechat_apps', 'iam_role_inheritance_archives', 'iam_role_model_migrations',
+    'iam_condition_retirement_migrations', 'iam_scope_migrations', 'jwks_keys', 'profile_links', 'profiles',
+    'schema_migrations', 'users'"
+  if ! schema_guard_state="$("$MYSQL_BIN" --defaults-extra-file="$MYSQL_DEFAULTS" --batch --skip-column-names "$MYSQL_DBNAME" -e "
+    /* iam_schema_guard */
+    SELECT COUNT(DISTINCT CASE WHEN TABLE_TYPE = 'BASE TABLE' AND object_name IN ($required_tables) THEN object_name END),
+           COUNT(*),
+           COUNT(*) - COUNT(DISTINCT CASE WHEN TABLE_TYPE = 'BASE TABLE'
+             AND object_name IN ('iam_authorization_retirement_audit', $required_tables) THEN object_name END)
+    FROM (
+      SELECT TABLE_TYPE, $runtime_table_name AS object_name
+      FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
+    ) AS runtime_inventory;
+  " 2>"$ERROR_PATH")"; then
     fail "database schema guard query failed"
     return 1
   fi
